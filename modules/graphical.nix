@@ -33,6 +33,7 @@
 
   # };
 
+  hardware.uinput.enable = true;
   users.users.${config._.user}.extraGroups = [ "input" "uinput" ];
   users.groups.uinput = { };
   users.groups.input = { };
