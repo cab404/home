@@ -21,6 +21,9 @@
 
     maliit-keyboard
 
+    smartmontools
+    iomelt
+
     # ffffffffucking nix!
     # quodlibet-full
 
