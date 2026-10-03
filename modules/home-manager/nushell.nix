@@ -2,9 +2,9 @@ args @ { pkgs, lib, ... }:
 let
   on = { enable = true; };
   custom_completions = pkgs.fetchFromGitHub {
-    rev = "3568fba7e96228a6d5afc9613f7ab0f29ab8cde6";
-    hash = "sha256-cwAAtNW5fVEHZ/fHxiYeFVppCJnOEQClMAz2mZ6mpok=";
-    owner = "cab404";
+    rev = "3ffc5aa43194bb4d5295dec9fbf0a18b3a2dddfc";
+    hash = "sha256-/6nbTNfpkNRUJcXnQKw9yrm3UAvgfUoyKbNRUkQAfPY=";
+    owner = "nushell";
     repo = "nu_scripts";
   };
 in
@@ -34,8 +34,25 @@ in
         isolation: true
       }
 
+      # multiple par-each on the same pipeline no wok on this nu, if thread count is the same,
+      # cause it tries re-using the same threadpool and deadlocks. kkkkk
+      # so — different thread counts per each par-each.
+      def "manpages" [] {
+        ^man -w
+          | str trim
+          | split row (char esep)
+          | par-each -t 21 { glob $'($in)/man?' }
+          | flatten
+          | par-each -t 20 { ls $in | get name }
+          | flatten
+          | path basename
+          | str replace ".gz" ""
+      }
+
+      export extern "man" [ ...targets: string@"manpages" ]
+
       ${ with builtins;
-        [ "man" ]#[ "pass" "ssh" "make" "nix" "gh" "curl" "cargo" "claude" "rg" "adb" "man" "yarn" ]
+        [ ]#[ "man" "pass" "ssh" "make" "nix" "gh" "curl" "cargo" "claude" "rg" "adb" "man" "yarn" ]
         |> map (prog: "source ${custom_completions}/custom-completions/${prog}/${prog}-completions.nu")
         |> concatStringsSep "\n"
       }
@@ -44,7 +61,7 @@ in
         mkdir -v $p; cd $p;
       }
 
-      def _what_complete [] { which | get command }
+      def _what_complete [] { which | where type == external | get command }
       def what (cmd: string@_what_complete) {
         which $cmd | get path | path expand
       }
