@@ -31,6 +31,7 @@ with import ../../lib.nix args;
   home.shell.enableBashIntegration = true;
   home.shellAliases = {
     "nfb" = "nix build --no-link --print-out-paths";
+    "nfbI" = "NIXPKGS_ALLOW_UNFREE=1 nix build --no-link --impure --print-out-paths";
     "nfl" = "nix flake update";
     "ns" = "nix search --offline nixpkgs";
     "nm" = "nmcli";
