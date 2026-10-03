@@ -52,7 +52,7 @@
     };
   };
 
-  services.inputplumber.enable = true;
+  # services.inputplumber.enable = true;
 
   services.resolved = {
     enable = true;
