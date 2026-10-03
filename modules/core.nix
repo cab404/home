@@ -12,7 +12,7 @@
   environment.localBinInPath = true;
   environment.defaultPackages = (with pkgs; [
     # this section is a tribute to my PEP-8 hatred
-    ntfsprogs btrfs-progs
+    ntfsprogs btrfs-progs exfatprogs
   ]);
 
   documentation.man = {
