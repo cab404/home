@@ -70,7 +70,6 @@
     vim
     cryptsetup
     docker-compose
-    btrfs-progs
     thin-provisioning-tools
     hexedit
     git
