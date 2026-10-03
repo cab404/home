@@ -2,6 +2,10 @@
   description = "cab's system config";
   nixConfig = {
     extra-substituters = [
+      "ssh-ng://eris.keter?trusted=true&base64-ssh-public-host-key=c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSUErV1FxcmlOaiszQUxOQWl2eFN0T2JyTUliWk8zMWpuN2ZGQmtWajBzajMgcm9vdEBlcmlz"
+      "ssh-ng://baba.keter?trusted=true&base64-ssh-public-host-key=c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSUpzNHRNL3AxOVkrcHZYcUw3MStlRlNsc0dTcUN4a0ZSdnp1Y2ZkRjNOS08gcm9vdEBiYWJh"
+      # "ssh-ng://baba.keter?trusted=true"
+      # "ssh-ng://eris.keter?trusted=true"
       "https://cache.nixos.org"
       "https://helix.cachix.org"
       "https://nix-community.cachix.org"
