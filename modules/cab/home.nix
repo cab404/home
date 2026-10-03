@@ -140,7 +140,6 @@ let inherit (prelude) on enableThings; in {
         # Personal data and sync
         # anytype # too old
         gnupg
-        nextcloud-client # meh
 
         # Themes, all of them
         adwaita-qt

@@ -146,7 +146,6 @@ in {
 
         # Personal data and sync
         gnupg
-        nextcloud-client
 
         # Themes, all of them
         adwaita-qt
