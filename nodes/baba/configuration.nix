@@ -18,7 +18,8 @@
     <modules/recipes/docker.nix>
     <modules/recipes/splash.nix>
     <modules/recipes/tailscale.nix>
-    # <modules/recipes/sunshine.nix>
+    <modules/recipes/wivrn.nix>
+    <modules/recipes/steam.nix>
   ];
 
   # the keyboard got weird
