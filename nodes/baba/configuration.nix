@@ -60,7 +60,10 @@
 
   boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
 
-  services.udev.packages = with pkgs; [ qFlipper ];
+  services.udev.packages = with pkgs; [
+    qFlipper
+    r2modman
+  ];
 
   services.ratbagd = on;
 

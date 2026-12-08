@@ -1,0 +1,829 @@
+From 35deb6e08a3f3cd761f9505d2450c221f6e0d1b5 Mon Sep 17 00:00:00 2001
+From: cab <cab+claude@cab.moe>
+Date: Sat, 7 Nov 2026 02:55:30 +0400
+Subject: [PATCH] linux: Add Network UPS Tools (NUT) UPS backend
+
+UPSes that are not USB HID Power Device Class (e.g. the many Megatec/Q1
+units handled by NUT's nutdrv_qx, blazer_usb, blazer_ser) are invisible
+to UPower, so desktops cannot show their charge or runtime.
+
+Add a UpDevice that polls NUT's upsd over its plain-text TCP protocol
+("LIST VAR <ups>") every 5 seconds, asynchronously and without a NUT
+client library, and maps the variables onto a UPS device:
+
+  ups.status        -> state (OB/DISCHRG, CHRG, OL), on-battery
+  battery.charge    -> percentage
+  battery.runtime   -> time-to-empty (while discharging)
+  battery.voltage   -> voltage
+  battery.type      -> technology
+  device.*/ups.*    -> vendor, model, serial
+
+Without battery.charge the LB flag drives a coarse battery-level
+instead. If upsd is unreachable or reports an error (DATA-STALE,
+DRIVER-NOT-CONNECTED, ...), the device stays exported but not present.
+
+UPSes are configured with NutUPS=upsname[@host[:port]];... in
+UPower.conf, falling back to the UPOWER_NUT_UPS environment variable.
+The shipped unit denies IP access, so a drop-in is needed to reach upsd.
+---
+ etc/UPower.conf           |  15 +
+ src/linux/meson.build     |   2 +
+ src/linux/up-backend.c    |  59 ++++
+ src/linux/up-device-nut.c | 575 ++++++++++++++++++++++++++++++++++++++
+ src/linux/up-device-nut.h |  39 +++
+ src/linux/up-native.c     |   7 +
+ 6 files changed, 697 insertions(+)
+ create mode 100644 src/linux/up-device-nut.c
+ create mode 100644 src/linux/up-device-nut.h
+
+diff --git a/etc/UPower.conf b/etc/UPower.conf
+index 673c6d7..9b64d05 100644
+--- a/etc/UPower.conf
++++ b/etc/UPower.conf
+@@ -18,6 +18,21 @@
+ # default=false
+ EnableWattsUpPro=false
+ 
++# UPSes managed by Network UPS Tools (NUT) to expose as UPower devices.
++#
++# A list of upsname[@host[:port]] entries, separated by ';', as in
++# NutUPS=myups@localhost;rack@10.0.0.2:3493
++# The host defaults to localhost and the port to 3493. Variables are read
++# from upsd without logging in. If empty, the UPOWER_NUT_UPS environment
++# variable is used instead.
++#
++# The shipped upower.service denies IP access. To reach upsd, add a drop-in
++# with RestrictAddressFamilies=AF_INET AF_INET6 and IPAddressAllow=localhost
++# (or the address of the NUT server).
++#
++# default=
++NutUPS=
++
+ # Don't poll the kernel for battery level changes.
+ #
+ # Some hardware will send us battery level changes through
+diff --git a/src/linux/meson.build b/src/linux/meson.build
+index 55fee12..09aa06a 100644
+--- a/src/linux/meson.build
++++ b/src/linux/meson.build
+@@ -14,6 +14,8 @@ upshared += { 'linux': static_library('upshared',
+         'up-device-supply-battery.h',
+         'up-device-hid.c',
+         'up-device-hid.h',
++        'up-device-nut.c',
++        'up-device-nut.h',
+         'up-device-wup.c',
+         'up-device-wup.h',
+         'up-device-bluez.c',
+diff --git a/src/linux/up-backend.c b/src/linux/up-backend.c
+index fb0e0b2..619937a 100644
+--- a/src/linux/up-backend.c
++++ b/src/linux/up-backend.c
+@@ -41,6 +41,7 @@
+ #include "up-device-wup.h"
+ #include "up-device-hid.h"
+ #include "up-device-bluez.h"
++#include "up-device-nut.h"
+ #include "up-input.h"
+ #include "up-config.h"
+ #ifdef HAVE_IDEVICE
+@@ -71,6 +72,9 @@ struct UpBackendPrivate
+ 	/* BlueZ */
+ 	guint			 bluez_watch_id;
+ 	GDBusObjectManager	*bluez_client;
++
++	/* Network UPS Tools */
++	GPtrArray		*nut_devices;
+ };
+ 
+ enum {
+@@ -512,6 +516,57 @@ udev_device_removed_cb (UpBackend *backend, GObject *device)
+ 	g_signal_emit (backend, signals[SIGNAL_DEVICE_REMOVED], 0, device);
+ }
+ 
++/**
++ * up_backend_nut_coldplug:
++ *
++ * Adds the NUT UPSes listed in the NutUPS configuration key, or in the
++ * UPOWER_NUT_UPS environment variable when the key is empty.
++ **/
++static void
++up_backend_nut_coldplug (UpBackend *backend)
++{
++	g_autofree gchar *specs = NULL;
++	g_auto(GStrv) list = NULL;
++
++	specs = up_config_get_string (backend->priv->config, "NutUPS");
++	if (specs == NULL || *g_strstrip (specs) == '\0') {
++		g_clear_pointer (&specs, g_free);
++		specs = g_strdup (g_getenv ("UPOWER_NUT_UPS"));
++	}
++	if (specs == NULL)
++		return;
++
++	backend->priv->nut_devices = g_ptr_array_new_with_free_func (g_object_unref);
++
++	list = g_strsplit_set (specs, ";, \t", -1);
++	for (guint i = 0; list[i] != NULL; i++) {
++		g_autoptr(GObject) native = NULL;
++		g_autoptr(GError) error = NULL;
++		UpDevice *device;
++
++		if (*list[i] == '\0')
++			continue;
++
++		native = up_device_nut_native_new (list[i]);
++		if (native == NULL)
++			continue;
++
++		device = g_initable_new (UP_TYPE_DEVICE_NUT, NULL, &error,
++					 "daemon", backend->priv->daemon,
++					 "native", native,
++					 NULL);
++		if (device == NULL) {
++			g_warning ("failed to add NUT UPS '%s': %s", list[i], error->message);
++			continue;
++		}
++
++		g_ptr_array_add (backend->priv->nut_devices, device);
++		g_debug ("emitting device-added: NUT UPS %s", list[i]);
++		if (update_added_duplicate_device (backend, device))
++			g_signal_emit (backend, signals[SIGNAL_DEVICE_ADDED], 0, device);
++	}
++}
++
+ /**
+  * up_backend_coldplug:
+  * @backend: The %UpBackend class instance
+@@ -563,6 +618,8 @@ up_backend_coldplug (UpBackend *backend, UpDaemon *daemon)
+ 
+ 	g_assert (g_initable_init (G_INITABLE (backend->priv->udev_enum), NULL, NULL));
+ 
++	up_backend_nut_coldplug (backend);
++
+ 	return TRUE;
+ }
+ 
+@@ -578,6 +635,7 @@ up_backend_unplug (UpBackend *backend)
+ {
+ 	g_clear_object (&backend->priv->gudev_client);
+ 	g_clear_object (&backend->priv->udev_enum);
++	g_clear_pointer (&backend->priv->nut_devices, g_ptr_array_unref);
+ 	g_clear_object (&backend->priv->device_list);
+ 	g_clear_object (&backend->priv->lid_device);
+ 	g_clear_object (&backend->priv->daemon);
+@@ -944,6 +1002,7 @@ up_backend_finalize (GObject *object)
+ 	g_clear_object (&backend->priv->device_list);
+ 	g_clear_object (&backend->priv->gudev_client);
+ 	g_clear_object (&backend->priv->udev_enum);
++	g_clear_pointer (&backend->priv->nut_devices, g_ptr_array_unref);
+ 
+ 	bus = g_dbus_proxy_get_connection (backend->priv->logind_proxy);
+ 	g_dbus_connection_signal_unsubscribe (bus,
+diff --git a/src/linux/up-device-nut.c b/src/linux/up-device-nut.c
+new file mode 100644
+index 0000000..fee172a
+--- /dev/null
++++ b/src/linux/up-device-nut.c
+@@ -0,0 +1,575 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: t; c-basic-offset: 8 -*-
++ *
++ * Network UPS Tools (NUT) client backend for UPower.
++ *
++ * Exposes a UPS managed by NUT's upsd as an UPower UPS device, so that
++ * UPSes NUT supports but which are not USB HID Power Device Class (e.g.
++ * Megatec/Q1 units driven by nutdrv_qx or blazer_*) show up in desktop
++ * environments.
++ *
++ * The device talks the plain-text upsd network protocol (TCP, default
++ * port 3493) asynchronously: every poll opens a connection, issues
++ * "LIST VAR <ups>", and maps the variables onto UpDevice properties.
++ * No NUT client library is required.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++ *
++ */
++
++#include "config.h"
++
++#include <string.h>
++#include <glib.h>
++#include <gio/gio.h>
++
++#include "up-constants.h"
++#include "up-types.h"
++#include "up-common.h"
++#include "up-device-nut.h"
++
++#define UP_DEVICE_NUT_POLL_TIMEOUT	5	/* seconds */
++#define UP_DEVICE_NUT_QUERY_TIMEOUT	4	/* seconds, whole query */
++#define UP_DEVICE_NUT_MAX_LINES		4096
++
++#define NATIVE_PATH_KEY			"up-native-path"
++#define NATIVE_SPEC_KEY			"up-nut-spec"
++
++struct _UpDeviceNut
++{
++	UpDevice		 parent_instance;
++
++	gchar			*ups;		/* UPS name on upsd */
++	gchar			*host;		/* "host", "host:port" or "[v6]:port" */
++	GSocketClient		*client;
++	gboolean		 busy;		/* query in flight */
++	gboolean		 have_data;	/* last query succeeded */
++};
++
++G_DEFINE_TYPE (UpDeviceNut, up_device_nut, UP_TYPE_DEVICE)
++
++typedef struct
++{
++	UpDeviceNut		*self;		/* owned */
++	GCancellable		*cancellable;
++	guint			 watchdog_id;
++	GSocketConnection	*conn;
++	GDataInputStream	*in;
++	gchar			*cmd;
++	GHashTable		*vars;
++	guint			 n_lines;
++} NutQuery;
++
++/* ------------------------------------------------------------------------ */
++
++static gboolean
++nut_ups_name_is_valid (const gchar *name)
++{
++	if (name == NULL || *name == '\0')
++		return FALSE;
++	for (const gchar *p = name; *p != '\0'; p++) {
++		if (!g_ascii_isalnum (*p) && *p != '_' && *p != '-' && *p != '.')
++			return FALSE;
++	}
++	return TRUE;
++}
++
++/* "ups", "ups@host", "ups@host:port", "ups@[::1]:port" */
++static gboolean
++nut_parse_spec (const gchar *spec, gchar **ups, gchar **host)
++{
++	const gchar *at;
++	g_autofree gchar *u = NULL;
++	g_autofree gchar *h = NULL;
++
++	at = strchr (spec, '@');
++	if (at == NULL) {
++		u = g_strdup (spec);
++		h = g_strdup ("localhost");
++	} else {
++		u = g_strndup (spec, at - spec);
++		h = g_strdup (at + 1);
++	}
++	g_strstrip (u);
++	g_strstrip (h);
++
++	if (!nut_ups_name_is_valid (u) || *h == '\0')
++		return FALSE;
++
++	*ups = g_steal_pointer (&u);
++	*host = g_steal_pointer (&h);
++	return TRUE;
++}
++
++/**
++ * up_device_nut_native_new:
++ * @spec: "upsname[@host[:port]]"
++ *
++ * Creates the native object used to track a NUT UPS. It carries the
++ * native path and the spec as object data.
++ *
++ * Returns: (transfer full): a new #GObject, or %NULL if @spec is invalid
++ **/
++GObject *
++up_device_nut_native_new (const gchar *spec)
++{
++	g_autofree gchar *ups = NULL;
++	g_autofree gchar *host = NULL;
++	g_autofree gchar *path = NULL;
++	GObject *native;
++
++	if (spec == NULL || !nut_parse_spec (spec, &ups, &host)) {
++		g_warning ("invalid NUT UPS specification '%s', expected upsname[@host[:port]]",
++			   spec ? spec : "(null)");
++		return NULL;
++	}
++
++	/* native path doubles as D-Bus object path element, keep it clean */
++	path = g_strdup_printf ("nut_%s_%s", ups, host);
++	for (gchar *p = path; *p != '\0'; p++) {
++		if (!g_ascii_isalnum (*p))
++			*p = '_';
++	}
++
++	native = g_object_new (G_TYPE_OBJECT, NULL);
++	g_object_set_data_full (native, NATIVE_PATH_KEY, g_steal_pointer (&path), g_free);
++	g_object_set_data_full (native, NATIVE_SPEC_KEY,
++				g_strdup_printf ("%s@%s", ups, host), g_free);
++	return native;
++}
++
++/* VAR <ups> <name> "<value>" ; value uses backslash escaping */
++static gboolean
++nut_parse_var_line (const gchar *line, const gchar *ups, gchar **name, gchar **value)
++{
++	const gchar *p;
++	const gchar *sp;
++	gsize ups_len;
++	g_autoptr(GString) val = NULL;
++
++	if (!g_str_has_prefix (line, "VAR "))
++		return FALSE;
++	p = line + 4;
++
++	ups_len = strlen (ups);
++	if (strncmp (p, ups, ups_len) != 0 || p[ups_len] != ' ')
++		return FALSE;
++	p += ups_len + 1;
++
++	sp = strchr (p, ' ');
++	if (sp == NULL || sp == p || sp[1] != '"')
++		return FALSE;
++
++	val = g_string_new (NULL);
++	for (const gchar *v = sp + 2; *v != '\0'; v++) {
++		if (*v == '\\' && v[1] != '\0') {
++			v++;
++			g_string_append_c (val, *v);
++		} else if (*v == '"') {
++			*name = g_strndup (p, sp - p);
++			*value = g_string_free (g_steal_pointer (&val), FALSE);
++			return TRUE;
++		} else {
++			g_string_append_c (val, *v);
++		}
++	}
++	return FALSE;
++}
++
++static gboolean
++nut_get_double (GHashTable *vars, const gchar *key, gdouble *out)
++{
++	const gchar *s = g_hash_table_lookup (vars, key);
++	gchar *end = NULL;
++	gdouble v;
++
++	if (s == NULL || *s == '\0')
++		return FALSE;
++	v = g_ascii_strtod (s, &end);
++	if (end == s)
++		return FALSE;
++	*out = v;
++	return TRUE;
++}
++
++/* first non-empty of two keys, made UTF-8 safe for D-Bus */
++static gchar *
++nut_get_string (GHashTable *vars, const gchar *key, const gchar *fallback)
++{
++	const gchar *s = g_hash_table_lookup (vars, key);
++
++	if ((s == NULL || *s == '\0') && fallback != NULL)
++		s = g_hash_table_lookup (vars, fallback);
++	if (s == NULL || *s == '\0')
++		return NULL;
++	return g_utf8_make_valid (s, -1);
++}
++
++/* ------------------------------------------------------------------------ */
++
++static void
++up_device_nut_set_unavailable (UpDeviceNut *self, const gchar *reason)
++{
++	if (self->have_data)
++		g_warning ("NUT UPS %s@%s unavailable: %s", self->ups, self->host, reason);
++	else
++		g_debug ("NUT UPS %s@%s unavailable: %s", self->ups, self->host, reason);
++
++	self->have_data = FALSE;
++	g_object_set (self,
++		      "is-present", FALSE,
++		      "state", UP_DEVICE_STATE_UNKNOWN,
++		      "battery-level", UP_DEVICE_LEVEL_NONE,
++		      "time-to-empty", (gint64) 0,
++		      "update-time", (guint64) g_get_real_time () / G_USEC_PER_SEC,
++		      NULL);
++}
++
++static void
++up_device_nut_apply (UpDeviceNut *self, GHashTable *vars)
++{
++	const gchar *status;
++	g_auto(GStrv) flags = NULL;
++	gboolean ol, ob, lb, chrg, dischrg;
++	gboolean has_charge;
++	gdouble charge = 0.0;
++	gdouble runtime = 0.0;
++	gdouble voltage = 0.0;
++	UpDeviceState state;
++	UpDeviceLevel level = UP_DEVICE_LEVEL_NONE;
++	UpDeviceTechnology technology;
++	g_autofree gchar *vendor = NULL;
++	g_autofree gchar *model = NULL;
++	g_autofree gchar *serial = NULL;
++	g_autofree gchar *chemistry = NULL;
++
++	status = g_hash_table_lookup (vars, "ups.status");
++	if (status == NULL || *status == '\0') {
++		up_device_nut_set_unavailable (self, "no ups.status");
++		return;
++	}
++
++	flags = g_strsplit_set (status, " \t", -1);
++	ol = g_strv_contains ((const gchar * const *) flags, "OL");
++	ob = g_strv_contains ((const gchar * const *) flags, "OB");
++	lb = g_strv_contains ((const gchar * const *) flags, "LB");
++	chrg = g_strv_contains ((const gchar * const *) flags, "CHRG");
++	dischrg = g_strv_contains ((const gchar * const *) flags, "DISCHRG");
++
++	has_charge = nut_get_double (vars, "battery.charge", &charge);
++	if (has_charge)
++		charge = CLAMP (charge, 0.0, 100.0);
++
++	if (ob || dischrg)
++		state = UP_DEVICE_STATE_DISCHARGING;
++	else if (chrg)
++		state = UP_DEVICE_STATE_CHARGING;
++	else if (ol && has_charge && charge < 100.0 - UP_DAEMON_EPSILON)
++		state = UP_DEVICE_STATE_CHARGING;
++	else if (ol)
++		state = UP_DEVICE_STATE_FULLY_CHARGED;
++	else
++		state = UP_DEVICE_STATE_UNKNOWN;	/* OFF, BYPASS, ... */
++
++	/* Without battery.charge only the LB flag says anything about the
++	 * battery: report a coarse level instead of a fake percentage. A
++	 * critical level makes the daemon compute warnings from the
++	 * (zero) percentage, which mirrors upsmon treating LB as fatal. */
++	if (!has_charge) {
++		if (lb)
++			level = UP_DEVICE_LEVEL_CRITICAL;
++		else if (state == UP_DEVICE_STATE_DISCHARGING)
++			level = UP_DEVICE_LEVEL_NORMAL;
++		else
++			level = UP_DEVICE_LEVEL_FULL;
++	}
++
++	/* Only the runtime is exported, not energy-rate: the display device
++	 * recomputes time-to-empty from energy/energy-rate, and NUT has no
++	 * battery energy to go with a load figure. */
++	if (state == UP_DEVICE_STATE_DISCHARGING) {
++		if (!nut_get_double (vars, "battery.runtime", &runtime) || runtime < 0)
++			runtime = 0;
++	}
++
++	nut_get_double (vars, "battery.voltage", &voltage);
++
++	chemistry = nut_get_string (vars, "battery.type", NULL);
++	technology = up_convert_device_technology (chemistry);
++
++	vendor = nut_get_string (vars, "device.mfr", "ups.mfr");
++	model = nut_get_string (vars, "device.model", "ups.model");
++	serial = nut_get_string (vars, "device.serial", "ups.serial");
++
++	if (!self->have_data)
++		g_debug ("NUT UPS %s@%s online: status '%s', charge %s",
++			 self->ups, self->host, status, has_charge ? "reported" : "missing");
++	self->have_data = TRUE;
++
++	g_object_set (self,
++		      "is-present", TRUE,
++		      "state", state,
++		      "percentage", (gdouble) charge,
++		      "battery-level", level,
++		      "time-to-empty", (gint64) runtime,
++		      "voltage", voltage,
++		      "technology", technology,
++		      "vendor", vendor,
++		      "model", model,
++		      "serial", serial,
++		      "update-time", (guint64) g_get_real_time () / G_USEC_PER_SEC,
++		      NULL);
++}
++
++/* ------------------------------------------------------------------------ */
++
++static void
++nut_query_free (NutQuery *q)
++{
++	if (q->watchdog_id != 0)
++		g_source_remove (q->watchdog_id);
++	if (q->conn != NULL)
++		g_io_stream_close (G_IO_STREAM (q->conn), NULL, NULL);
++	g_clear_object (&q->in);
++	g_clear_object (&q->conn);
++	g_clear_object (&q->cancellable);
++	g_clear_pointer (&q->vars, g_hash_table_unref);
++	g_free (q->cmd);
++	g_object_unref (q->self);
++	g_free (q);
++}
++
++static void
++nut_query_done (NutQuery *q, const GError *error)
++{
++	UpDeviceNut *self = q->self;
++
++	self->busy = FALSE;
++	if (error != NULL) {
++		const gchar *msg = error->message;
++		if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++			msg = "timed out";
++		up_device_nut_set_unavailable (self, msg);
++	} else {
++		up_device_nut_apply (self, q->vars);
++	}
++	nut_query_free (q);
++}
++
++static gboolean
++nut_query_watchdog_cb (gpointer user_data)
++{
++	NutQuery *q = user_data;
++
++	q->watchdog_id = 0;
++	g_cancellable_cancel (q->cancellable);
++	return G_SOURCE_REMOVE;
++}
++
++static void nut_query_read_cb (GObject *source, GAsyncResult *res, gpointer user_data);
++
++static void
++nut_query_read_next (NutQuery *q)
++{
++	g_data_input_stream_read_line_async (q->in, G_PRIORITY_DEFAULT,
++					     q->cancellable, nut_query_read_cb, q);
++}
++
++static void
++nut_query_read_cb (GObject *source, GAsyncResult *res, gpointer user_data)
++{
++	NutQuery *q = user_data;
++	g_autoptr(GError) error = NULL;
++	g_autofree gchar *line = NULL;
++	gchar *name = NULL;
++	gchar *value = NULL;
++
++	line = g_data_input_stream_read_line_finish (G_DATA_INPUT_STREAM (source), res, NULL, &error);
++	if (line == NULL) {
++		if (error == NULL)
++			error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CLOSED,
++						     "upsd closed the connection");
++		nut_query_done (q, error);
++		return;
++	}
++
++	if (++q->n_lines > UP_DEVICE_NUT_MAX_LINES) {
++		error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++					     "too many lines from upsd");
++		nut_query_done (q, error);
++		return;
++	}
++
++	if (g_str_has_prefix (line, "ERR ")) {
++		error = g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
++				     "upsd returned %s", line + 4);
++		nut_query_done (q, error);
++		return;
++	}
++
++	if (g_str_has_prefix (line, "END LIST VAR ")) {
++		nut_query_done (q, NULL);
++		return;
++	}
++
++	if (nut_parse_var_line (line, q->self->ups, &name, &value))
++		g_hash_table_replace (q->vars, name, value);
++
++	nut_query_read_next (q);
++}
++
++static void
++nut_query_write_cb (GObject *source, GAsyncResult *res, gpointer user_data)
++{
++	NutQuery *q = user_data;
++	g_autoptr(GError) error = NULL;
++
++	if (!g_output_stream_write_all_finish (G_OUTPUT_STREAM (source), res, NULL, &error)) {
++		nut_query_done (q, error);
++		return;
++	}
++	nut_query_read_next (q);
++}
++
++static void
++nut_query_connect_cb (GObject *source, GAsyncResult *res, gpointer user_data)
++{
++	NutQuery *q = user_data;
++	g_autoptr(GError) error = NULL;
++	GOutputStream *out;
++
++	q->conn = g_socket_client_connect_to_host_finish (G_SOCKET_CLIENT (source), res, &error);
++	if (q->conn == NULL) {
++		nut_query_done (q, error);
++		return;
++	}
++
++	q->in = g_data_input_stream_new (g_io_stream_get_input_stream (G_IO_STREAM (q->conn)));
++	g_data_input_stream_set_newline_type (q->in, G_DATA_STREAM_NEWLINE_TYPE_ANY);
++
++	q->cmd = g_strdup_printf ("LIST VAR %s\n", q->self->ups);
++	out = g_io_stream_get_output_stream (G_IO_STREAM (q->conn));
++	g_output_stream_write_all_async (out, q->cmd, strlen (q->cmd), G_PRIORITY_DEFAULT,
++					 q->cancellable, nut_query_write_cb, q);
++}
++
++static void
++up_device_nut_start_query (UpDeviceNut *self)
++{
++	NutQuery *q;
++
++	if (self->busy)
++		return;
++	self->busy = TRUE;
++
++	q = g_new0 (NutQuery, 1);
++	q->self = g_object_ref (self);
++	q->cancellable = g_cancellable_new ();
++	q->vars = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
++	q->watchdog_id = g_timeout_add_seconds (UP_DEVICE_NUT_QUERY_TIMEOUT,
++						nut_query_watchdog_cb, q);
++
++	g_socket_client_connect_to_host_async (self->client, self->host,
++					       UP_DEVICE_NUT_DEFAULT_PORT,
++					       q->cancellable, nut_query_connect_cb, q);
++}
++
++/* ------------------------------------------------------------------------ */
++
++static gboolean
++up_device_nut_coldplug (UpDevice *device)
++{
++	UpDeviceNut *self = UP_DEVICE_NUT (device);
++	GObject *native = up_device_get_native (device);
++	const gchar *spec;
++
++	spec = g_object_get_data (native, NATIVE_SPEC_KEY);
++	if (spec == NULL || !nut_parse_spec (spec, &self->ups, &self->host))
++		return FALSE;
++
++	g_debug ("monitoring NUT UPS %s on %s", self->ups, self->host);
++
++	/* The device is exported even before upsd answers: upsd commonly
++	 * starts after upowerd, and stays restartable independently. */
++	g_object_set (device,
++		      "type", UP_DEVICE_KIND_UPS,
++		      "power-supply", TRUE,
++		      "is-rechargeable", TRUE,
++		      "is-present", FALSE,
++		      "has-history", TRUE,
++		      "has-statistics", TRUE,
++		      "poll-timeout", UP_DEVICE_NUT_POLL_TIMEOUT,
++		      NULL);
++	return TRUE;
++}
++
++/* Results arrive asynchronously; report whether the last query worked. */
++static gboolean
++up_device_nut_refresh (UpDevice *device, UpRefreshReason reason)
++{
++	UpDeviceNut *self = UP_DEVICE_NUT (device);
++
++	up_device_nut_start_query (self);
++	return self->have_data;
++}
++
++static gboolean
++up_device_nut_get_on_battery (UpDevice *device, gboolean *on_battery)
++{
++	UpDeviceState state;
++	gboolean is_present;
++
++	g_return_val_if_fail (on_battery != NULL, FALSE);
++
++	g_object_get (device,
++		      "state", &state,
++		      "is-present", &is_present,
++		      NULL);
++	if (!is_present || state == UP_DEVICE_STATE_UNKNOWN)
++		return FALSE;
++
++	*on_battery = (state == UP_DEVICE_STATE_DISCHARGING);
++	return TRUE;
++}
++
++static void
++up_device_nut_init (UpDeviceNut *self)
++{
++	self->client = g_socket_client_new ();
++	g_socket_client_set_timeout (self->client, UP_DEVICE_NUT_QUERY_TIMEOUT);
++}
++
++static void
++up_device_nut_finalize (GObject *object)
++{
++	UpDeviceNut *self = UP_DEVICE_NUT (object);
++
++	g_clear_object (&self->client);
++	g_free (self->ups);
++	g_free (self->host);
++
++	G_OBJECT_CLASS (up_device_nut_parent_class)->finalize (object);
++}
++
++static void
++up_device_nut_class_init (UpDeviceNutClass *klass)
++{
++	GObjectClass *object_class = G_OBJECT_CLASS (klass);
++	UpDeviceClass *device_class = UP_DEVICE_CLASS (klass);
++
++	object_class->finalize = up_device_nut_finalize;
++	device_class->coldplug = up_device_nut_coldplug;
++	device_class->refresh = up_device_nut_refresh;
++	device_class->get_on_battery = up_device_nut_get_on_battery;
++}
+diff --git a/src/linux/up-device-nut.h b/src/linux/up-device-nut.h
+new file mode 100644
+index 0000000..2dd2efd
+--- /dev/null
++++ b/src/linux/up-device-nut.h
+@@ -0,0 +1,39 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: t; c-basic-offset: 8 -*-
++ *
++ * Network UPS Tools (NUT) client backend for UPower.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++ *
++ */
++
++#ifndef __UP_DEVICE_NUT_H__
++#define __UP_DEVICE_NUT_H__
++
++#include <glib-object.h>
++#include "up-device.h"
++
++G_BEGIN_DECLS
++
++#define UP_TYPE_DEVICE_NUT (up_device_nut_get_type ())
++G_DECLARE_FINAL_TYPE (UpDeviceNut, up_device_nut, UP, DEVICE_NUT, UpDevice)
++
++/* Default upsd TCP port */
++#define UP_DEVICE_NUT_DEFAULT_PORT 3493
++
++GObject		*up_device_nut_native_new	(const gchar	*spec);
++
++G_END_DECLS
++
++#endif /* __UP_DEVICE_NUT_H__ */
+diff --git a/src/linux/up-native.c b/src/linux/up-native.c
+index 7c31a8b..b377a14 100644
+--- a/src/linux/up-native.c
++++ b/src/linux/up-native.c
+@@ -41,6 +41,13 @@ const gchar *
+ up_native_get_native_path (GObject *object)
+ {
+ 	GUdevDevice *device;
++	const gchar *path;
++
++	/* Devices without a udev or D-Bus counterpart (e.g. NUT UPSes)
++	 * attach their native path as object data */
++	path = g_object_get_data (object, "up-native-path");
++	if (path != NULL)
++		return path;
+ 
+ 	/* That's a UpBluez */
+ 	if (G_IS_DBUS_OBJECT (object))
+-- 
+2.43.0
+
