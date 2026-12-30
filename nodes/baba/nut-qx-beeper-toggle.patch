@@ -1,0 +1,122 @@
+--- a/drivers/nutdrv_qx.c
++++ b/drivers/nutdrv_qx.c
+@@ -2469,6 +2469,67 @@
+ 
+ /* == Driver functions implementations == */
+ 
++/* Some subdrivers (e.g. Voltronic-QS, Megatec/Q1) can only toggle the beeper.
++ * For them, emulate beeper.enable/beeper.disable from beeper.toggle and the
++ * reported ups.beeper.status, and honour the alarm_control option. */
++static int	qx_beeper_toggle_only(void)
++{
++	return find_nut_info("beeper.toggle", QX_FLAG_CMD, QX_FLAG_SKIP) != NULL
++		&& find_nut_info("beeper.disable", QX_FLAG_CMD, 0) == NULL
++		&& find_nut_info("beeper.enable", QX_FLAG_CMD, 0) == NULL;
++}
++
++static int	qx_beeper_set_via_toggle(const int enable)
++{
++	const char	*status = dstate_getinfo("ups.beeper.status");
++
++	if (status == NULL) {
++		upslogx(LOG_WARNING,
++			"%s: ups.beeper.status is unknown, refusing to toggle blindly",
++			__func__);
++		return STAT_INSTCMD_FAILED;
++	}
++
++	if ((strcasecmp(status, "enabled") == 0) == (enable != 0)) {
++		upslogx(LOG_INFO, "%s: beeper is already %s",
++			__func__, status);
++		return STAT_INSTCMD_HANDLED;
++	}
++
++	return instcmd("beeper.toggle", NULL);
++}
++
++static void	qx_enforce_alarm_control(void)
++{
++	static int	attempts = 0;
++	const char	*want = getval("alarm_control");
++	const char	*status;
++
++	if (want == NULL || strcasecmp(want, "disabled") || !qx_beeper_toggle_only())
++		return;
++
++	status = dstate_getinfo("ups.beeper.status");
++	if (status == NULL || strcasecmp(status, "enabled")) {
++		attempts = 0;
++		return;
++	}
++
++	/* Don't flip the beeper forever if the status bit doesn't follow */
++	if (attempts >= 3) {
++		if (attempts == 3) {
++			upslogx(LOG_WARNING,
++				"alarm_control=disabled: beeper still reported enabled after %d toggles, giving up",
++				attempts);
++			attempts++;
++		}
++		return;
++	}
++
++	attempts++;
++	upslogx(LOG_NOTICE, "alarm_control=disabled: muting the beeper via beeper.toggle");
++	qx_beeper_set_via_toggle(0);
++}
++
+ /* See header file for details. */
+ int	instcmd(const char *cmdname, const char *extradata)
+ {
+@@ -2508,6 +2569,13 @@
+ 			return instcmd("load.on.delay", "0");
+ 		}
+ 
++		if (qx_beeper_toggle_only()) {
++			if (!strcasecmp(cmdname, "beeper.enable"))
++				return qx_beeper_set_via_toggle(1);
++			if (!strcasecmp(cmdname, "beeper.disable"))
++				return qx_beeper_set_via_toggle(0);
++		}
++
+ 		if (!strcasecmp(cmdname, "load.off")) {
+ 			return instcmd("load.off.delay", "0");
+ 		}
+@@ -3177,6 +3245,7 @@
+ {
+ 	time_t		now;
+ 	static int	retry = 0;
++	int		full_update = 0;
+ 
+ 	upsdebugx(1, "%s...", __func__);
+ 
+@@ -3212,6 +3281,7 @@
+ 
+ 		lastpoll = now;
+ 		data_has_changed = FALSE;
++		full_update = 1;
+ 
+ 		ups_alarm_set();
+ 		alarm_commit();
+@@ -3247,6 +3317,9 @@
+ 	retry = 0;
+ 
+ 	dstate_dataok();
++
++	if (full_update)
++		qx_enforce_alarm_control();
+ }
+ 
+ /* Initialise data from UPS */
+@@ -3266,6 +3339,11 @@
+ 	/* Init battery guesstimation */
+ 	qx_initbattery();
+ 
++	if (qx_beeper_toggle_only()) {
++		dstate_addcmd("beeper.enable");
++		dstate_addcmd("beeper.disable");
++	}
++
+ 	if (dstate_getinfo("ups.delay.start")) {
+ 
+ 		/* Retrieve user defined delay settings */
