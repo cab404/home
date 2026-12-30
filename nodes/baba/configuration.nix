@@ -20,6 +20,7 @@
     <modules/recipes/tailscale.nix>
     <modules/recipes/wivrn.nix>
     <modules/recipes/steam.nix>
+    <modules/recipes/sunshine.nix>
   ];
 
   # the keyboard got weird

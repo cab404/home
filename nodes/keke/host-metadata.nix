@@ -1,4 +1,4 @@
 {
   system = "x86_64-linux";
-  host = "keke";
+  host = "keke.lan";
 }

@@ -275,12 +275,13 @@ export def "main deploy" [
         $"'($sourcePath)#nixosConfigurations.($hostname).config.system.build.toplevel'"
         --print-out-paths
         --accept-flake-config
+        --log-format internal-json
         # --log-format internal-json
   ]
 
   let builtSystem = try {
     log info $"Building system on ($eBuildHost)"
-    run-external ...(remoteExecute $hostInfo $buildCommand) # o+e>| nom --json
+    run-external ...(remoteExecute $hostInfo $buildCommand) o+e>| nom --json
   } catch {
     log error $"Build failed: exited with ($env.LAST_EXIT_CODE | into string)"
     exit $env.LAST_EXIT_CODE
