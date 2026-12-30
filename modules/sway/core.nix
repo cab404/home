@@ -147,6 +147,38 @@ with prelude; let __findFile = prelude.__findFile; in {
 
   };
 
+  # logind = lib.mkDefault {
+  #   # lidSwitch = "hybrid-sleep";
+  #   # lidSwitchExternalPower = "hybrid-sleep";
+  #   extraConfig = ''
+  #     # IdleAction=lock
+  #     # IdleActionSec=30
+  #     HandlePowerKey=suspend
+  #   '';
+  # };
+
+  # OOOF, that was interesting never remembered it being here
+  # actkbd = on // {
+  #   bindings = [
+  #     {
+  #       keys = [ 224 ];
+  #       events = [ "key" ];
+  #       command = "/run/current-system/sw/bin/light -T 0.6";
+  #     }
+  #     {
+  #       keys = [ 225 ];
+  #       events = [ "key" ];
+  #       command =
+  #         "/run/current-system/sw/bin/light -A 0.1; /run/current-system/sw/bin/light -T 1.5";
+  #     }
+  #     # that's pretty much ctrlaltdel on steroids - lalt + super + ralt + rctrl + delete
+  #     {
+  #       keys = [ 56 97 100 111 125 ];
+  #       events = [ "key" ];
+  #       command = "/run/current-system/sw/bin/killall -9 sway";
+  #     }
+  #   ];
+  # };
   wayland.windowManager.sway = on // {
     wrapperFeatures.gtk = true;
 
