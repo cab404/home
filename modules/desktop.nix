@@ -60,10 +60,6 @@ with import ../lib.nix args; {
       controlSocket = on;
     };
 
-    locate = on // {
-      package = pkgs.plocate;
-    };
-
     avahi = on // {
       publish = on // {
         userServices = true;
@@ -71,41 +67,7 @@ with import ../lib.nix args; {
     };
 
     flatpak = on;
-
     printing = on // { drivers = [ pkgs.gutenprint ]; };
-
-    # logind = lib.mkDefault {
-    #   # lidSwitch = "hybrid-sleep";
-    #   # lidSwitchExternalPower = "hybrid-sleep";
-    #   extraConfig = ''
-    #     # IdleAction=lock
-    #     # IdleActionSec=30
-    #     HandlePowerKey=suspend
-    #   '';
-    # };
-
-    # OOOF, that was interesting never remembered it being here
-    # actkbd = on // {
-    #   bindings = [
-    #     {
-    #       keys = [ 224 ];
-    #       events = [ "key" ];
-    #       command = "/run/current-system/sw/bin/light -T 0.6";
-    #     }
-    #     {
-    #       keys = [ 225 ];
-    #       events = [ "key" ];
-    #       command =
-    #         "/run/current-system/sw/bin/light -A 0.1; /run/current-system/sw/bin/light -T 1.5";
-    #     }
-    #     # that's pretty much ctrlaltdel on steroids - lalt + super + ralt + rctrl + delete
-    #     {
-    #       keys = [ 56 97 100 111 125 ];
-    #       events = [ "key" ];
-    #       command = "/run/current-system/sw/bin/killall -9 sway";
-    #     }
-    #   ];
-    # };
 
   };
 
@@ -134,7 +96,6 @@ with import ../lib.nix args; {
   environment.systemPackages = with pkgs; [
     dconf
     pkgs.xfconf # programs <3 configs
-    polkit_gnome # and polkit guis :\
   ];
 
 
